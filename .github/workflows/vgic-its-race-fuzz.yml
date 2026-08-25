@@ -131,11 +131,17 @@ jobs:
 
       - name: Build KVM selftests (arm64)
         run: |
+          # Pass --sysroot only as a compile flag (CFLAGS), not baked into CC.
+          # If --sysroot is in CC the linker inherits it and doubles the path:
+          #   cannot find /usr/aarch64-linux-gnu/lib/libc.so.6
+          #              inside /usr/aarch64-linux-gnu
+          # The cross-linker finds libc via its own multilib search path;
+          # we only need --sysroot so the compiler finds <bits/wordsize.h>.
           SYSROOT=/usr/aarch64-linux-gnu
           make -j$(nproc) \
             ARCH=arm64 \
             CROSS_COMPILE=${CROSS_COMPILE} \
-            CC="${CROSS_COMPILE}gcc --sysroot=${SYSROOT}" \
+            CFLAGS="--sysroot=${SYSROOT}" \
             -C tools/testing/selftests/kvm \
             OUTPUT=$(pwd)/kvm-selftests \
             arm64/vgic_its_race_fuzz
