@@ -81,12 +81,22 @@ jobs:
       # ── toolchain ────────────────────────────────────────────────────────
       - name: Install cross-toolchain and build dependencies
         run: |
+          # Add arm64 dpkg architecture first so we can install arm64 dev libs
+          sudo dpkg --add-architecture arm64
           sudo apt-get update -qq
+          # Core cross-compilation toolchain
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu \
-            bc bison flex libelf-dev libssl-dev \
-            make cpio gzip
+            libc6-dev-arm64-cross \
+            linux-libc-dev-arm64-cross \
+            bc bison flex \
+            libelf-dev libssl-dev \
+            make cpio gzip pkg-config
+          # arm64 ELF/SSL dev libs needed by the KVM selftest build
+          sudo apt-get install -y --no-install-recommends \
+            libelf-dev:arm64 libssl-dev:arm64 \
+            || true   # best-effort; kernel Image build doesn't need them
 
       # ── kernel config ─────────────────────────────────────────────────
       - name: Generate base defconfig for arm64
@@ -112,12 +122,19 @@ jobs:
       # ── KVM selftests (includes harness) ─────────────────────────────
       - name: Build KVM selftests (arm64)
         run: |
+          # The KVM selftest Makefile cross-compiles the test binaries.
+          # We must point it at the aarch64 sysroot so it can find
+          # bits/wordsize.h and friends.  The cross-compiler on ubuntu-24.04
+          # keeps its sysroot under /usr/aarch64-linux-gnu.
+          SYSROOT=/usr/aarch64-linux-gnu
           make -j$(nproc) \
             ARCH=arm64 \
             CROSS_COMPILE=${CROSS_COMPILE} \
+            CC="${CROSS_COMPILE}gcc --sysroot=${SYSROOT}" \
             -C tools/testing/selftests/kvm \
-            TARGETS=arm64 \
-            OUTPUT=$(pwd)/kvm-selftests
+            OUTPUT=$(pwd)/kvm-selftests \
+            INSTALL_PATH=$(pwd)/kvm-selftests \
+            arm64/vgic_its_race_fuzz
 
       # ── initramfs ─────────────────────────────────────────────────────
       - name: Build static harness_init
