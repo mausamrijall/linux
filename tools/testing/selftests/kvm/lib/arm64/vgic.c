@@ -210,3 +210,32 @@ int vgic_its_setup(struct kvm_vm *vm)
 
 	return its_fd;
 }
+
+/*
+ * vgic_its_setup_at - Set up an ITS at an explicit GPA
+ *
+ * Same as vgic_its_setup() but maps the ITS MMIO window at @its_base_gpa
+ * instead of the hardcoded GITS_BASE_GPA.  This allows a second independent
+ * ITS instance to be created alongside the first, which is required by the
+ * vgic_its_race_fuzz harness to exercise ITE-aliasing races.
+ *
+ * The caller must ensure @its_base_gpa is KVM_VGIC_V3_ITS_SIZE-aligned and
+ * does not overlap any other MMIO region already in the VM.
+ */
+int vgic_its_setup_at(struct kvm_vm *vm, u64 its_base_gpa)
+{
+	int its_fd = kvm_create_device(vm, KVM_DEV_TYPE_ARM_VGIC_ITS);
+	u64 attr;
+
+	attr = its_base_gpa;
+	kvm_device_attr_set(its_fd, KVM_DEV_ARM_VGIC_GRP_ADDR,
+			    KVM_VGIC_ITS_ADDR_TYPE, &attr);
+
+	kvm_device_attr_set(its_fd, KVM_DEV_ARM_VGIC_GRP_CTRL,
+			    KVM_DEV_ARM_VGIC_CTRL_INIT, NULL);
+
+	virt_map(vm, its_base_gpa, its_base_gpa,
+		 vm_calc_num_guest_pages(vm->mode, KVM_VGIC_V3_ITS_SIZE));
+
+	return its_fd;
+}

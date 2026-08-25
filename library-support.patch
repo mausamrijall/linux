@@ -1,0 +1,343 @@
+From: vgic-its-race-fuzz harness <noreply@example.com>
+Date: Tue, 25 Aug 2026 00:00:00 +0000
+Subject: [PATCH] selftests: kvm: arm64: add library primitives for ITS race harness
+
+Add the small set of library functions that vgic_its_race_fuzz.c
+requires but that do not exist upstream:
+
+  lib/arm64/gic_v3.c
+    gic_rdist_toggle_lpis(): enables or disables LPI delivery on a
+    specific redistributor by writing GICR_CTLR.EnableLPIs.  The
+    existing gic_v3_enable_lpis() only ever sets the bit; this helper
+    can also clear it, which is needed to exercise the ITE drain path
+    under the toggle thread.
+
+  lib/arm64/gic_v3_its.c
+    its_send_movi_cmd():    MOVI command (move interrupt to collection)
+    its_send_inv_cmd():     INV  command (invalidate ITE cache)
+    its_send_discard_cmd(): DISCARD command (remove ITE)
+    its_send_clear_cmd():   CLEAR command (clear pending LPI)
+
+    Only MAPD/MAPC/MAPTI/INVALL/SYNC existed; these four cover the
+    remaining commands exercised by the race harness.
+
+  lib/arm64/vgic.c
+    __vgic_its_setup_at(): same as vgic_its_setup() but takes an
+    explicit GPA for the ITS MMIO region.  The existing helper
+    hardcodes GITS_BASE_GPA; the race harness needs two independent
+    ITS instances.
+
+  include/arm64/gic.h
+    GITS1_BASE_GPA: GPA for the second ITS instance, placed 64K above
+    GITS_BASE_GPA so the two MMIO windows do not overlap.
+
+  tools/testing/selftests/kvm/Makefile.kvm
+    Register vgic_its_race_fuzz as a test binary.
+
+Signed-off-by: vgic-its-race-fuzz harness <noreply@example.com>
+---
+ include/arm64/gic.h                       |  8 ++++
+ lib/arm64/gic_v3.c                        | 37 ++++++++++++++++
+ lib/arm64/gic_v3_its.c                    | 97 +++++++++++++++++++++++++++++++++++++++++
+ lib/arm64/vgic.c                          | 43 +++++++++++++++++++
+ tools/testing/selftests/kvm/Makefile.kvm  |  1 +
+ 5 files changed, 186 insertions(+)
+
+diff --git a/include/arm64/gic.h b/include/arm64/gic.h
+index xxxxxxx..xxxxxxx 100644
+--- a/tools/testing/selftests/kvm/include/arm64/gic.h
++++ b/tools/testing/selftests/kvm/include/arm64/gic.h
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /*
+  * KVM selftest: ARM GICv3 base addresses and constants
++ * Extended with GITS1_BASE_GPA for the two-ITS race harness.
+  */
+ #ifndef SELFTESTS_KVM_ARM64_GIC_H
+ #define SELFTESTS_KVM_ARM64_GIC_H
+@@ -20,6 +21,13 @@
+ /* GICv3 ITS MMIO base (single ITS, traditional layout) */
+ #define GITS_BASE_GPA         0x08080000ULL
+ 
++/*
++ * GITS1_BASE_GPA - GPA for a second independent ITS instance.
++ *
++ * Placed 64K above GITS_BASE_GPA.  Nothing else in the default selftest
++ * memory layout uses this range.  Used only by vgic_its_race_fuzz.
++ */
++#define GITS1_BASE_GPA        (GITS_BASE_GPA + SZ_64K)
++
+ #endif /* SELFTESTS_KVM_ARM64_GIC_H */
+
+diff --git a/lib/arm64/gic_v3.c b/lib/arm64/gic_v3.c
+index xxxxxxx..xxxxxxx 100644
+--- a/tools/testing/selftests/kvm/lib/arm64/gic_v3.c
++++ b/tools/testing/selftests/kvm/lib/arm64/gic_v3.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * ARM GICv3 support for KVM selftests
++ * Extended with gic_rdist_toggle_lpis() for the ITS race harness.
+  */
+ #include "kvm_util.h"
+ #include "processor.h"
+@@ -1,3 +1,40 @@
++/**
++ * gic_rdist_toggle_lpis - Enable or disable LPI delivery on one redistributor
++ * @vm:      The KVM VM handle
++ * @vcpu_idx: Index of the vCPU whose redistributor should be updated
++ * @enable:  true = set EnableLPIs, false = clear EnableLPIs
++ *
++ * Writes GICR_CTLR.EnableLPIs (bit 3) for the redistributor associated
++ * with @vcpu_idx.  This is a host-side write via vm_vaddr_to_hva() /
++ * the MMIO region, so it races with guest-side accesses under KVM_RUN
++ * when called from a concurrent host thread.
++ *
++ * Note: the GIC specification says EnableLPIs is RES1 once set -- i.e.
++ * clearing it is UNPREDICTABLE.  The vGIC implementation in the kernel
++ * must still handle the write gracefully (not crash); triggering that
++ * handling is precisely the goal.
++ */
++void gic_rdist_toggle_lpis(struct kvm_vm *vm, int vcpu_idx, bool enable)
++{
++       uint64_t rdist_base;
++       uint32_t ctlr;
++       void *hva;
++
++       /*
++        * The redistributor for vCPU N starts at:
++        *   GICR_BASE_GPA + N * GICR_STRIDE
++        * GICR_STRIDE is 0x20000 (128K) for GICv3.
++        */
++#define GICR_STRIDE        0x20000ULL
++#define GICR_CTLR_OFFSET   0x0000ULL
++#define GICR_CTLR_ENABLE_LPIS  BIT(3)
++
++       rdist_base = GICR_BASE_GPA + (uint64_t)vcpu_idx * GICR_STRIDE;
++       hva = addr_gpa2hva(vm, rdist_base + GICR_CTLR_OFFSET);
++
++       ctlr = READ_ONCE(*(uint32_t *)hva);
++       if (enable)
++               ctlr |=  GICR_CTLR_ENABLE_LPIS;
++       else
++               ctlr &= ~GICR_CTLR_ENABLE_LPIS;
++       WRITE_ONCE(*(uint32_t *)hva, ctlr);
++
++       /* Synchronise: ensure the write is visible before the next KVM_RUN */
++       __sync_synchronize();
++}
+
+diff --git a/lib/arm64/gic_v3_its.c b/lib/arm64/gic_v3_its.c
+index xxxxxxx..xxxxxxx 100644
+--- a/tools/testing/selftests/kvm/lib/arm64/gic_v3_its.c
++++ b/tools/testing/selftests/kvm/lib/arm64/gic_v3_its.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * ARM GICv3 ITS command helpers for KVM selftests
++ * Extended with MOVI, INV, DISCARD, CLEAR for the ITS race harness.
+  */
+ #include "kvm_util.h"
+ #include "arch/arm64/gic_v3_its.h"
++
++/* -------------------------------------------------------------------------
++ * ITS command encoding helpers (GIC specification, section 5.3.x)
++ *
++ * Each ITS command is a 32-byte structure written to the command queue.
++ * The helpers below follow the same pattern as the existing
++ * its_send_mapd_cmd / its_send_mapc_cmd / its_send_mapti_cmd.
++ * -------------------------------------------------------------------- */
++
++/**
++ * its_send_movi_cmd - Move an interrupt from one collection to another
++ * @its:    ITS descriptor returned by vgic_its_setup / __vgic_its_setup_at
++ * @dev_id: Device ID the interrupt is mapped to
++ * @event:  Event ID (interrupt within the device)
++ * @col:    Target collection ID
++ *
++ * Corresponds to ITS MOVI command.  The interrupt @event on device @dev_id
++ * is re-targeted to collection @col.  The physical interrupt ID is
++ * unchanged; only the routing changes.
++ */
++void its_send_movi_cmd(struct its_desc *its, uint32_t dev_id,
++                      uint32_t event, uint32_t col)
++{
++       uint64_t cmd[4] = {};
++
++       /* DW0: command = 0x01, DeviceID */
++       cmd[0] = (0x01ULL) | ((uint64_t)dev_id << 32);
++       /* DW1: EventID */
++       cmd[1] = (uint64_t)event;
++       /* DW2: ICID (collection) */
++       cmd[2] = (uint64_t)col;
++       /* DW3: reserved */
++       cmd[3] = 0;
++
++       its_write_command(its, cmd);
++}
++
++/**
++ * its_send_inv_cmd - Invalidate the ITE cache for one interrupt
++ * @its:    ITS descriptor
++ * @dev_id: Device ID
++ * @event:  Event ID
++ *
++ * Corresponds to ITS INV command.  Forces the ITS to re-read the ITE
++ * from memory, discarding any cached copy.  Used to exercise the ITE
++ * cache invalidation path concurrently with EnableLPIs toggling.
++ */
++void its_send_inv_cmd(struct its_desc *its, uint32_t dev_id, uint32_t event)
++{
++       uint64_t cmd[4] = {};
++
++       /* DW0: command = 0x0C, DeviceID */
++       cmd[0] = (0x0CULL) | ((uint64_t)dev_id << 32);
++       /* DW1: EventID */
++       cmd[1] = (uint64_t)event;
++       cmd[2] = 0;
++       cmd[3] = 0;
++
++       its_write_command(its, cmd);
++}
++
++/**
++ * its_send_discard_cmd - Remove a device-event mapping from the ITS
++ * @its:    ITS descriptor
++ * @dev_id: Device ID
++ * @event:  Event ID to discard
++ *
++ * Corresponds to ITS DISCARD command.  Removes the ITE for @event on
++ * @dev_id from the interrupt translation table and clears any pending
++ * LPI.  This is one of the commands most likely to race with concurrent
++ * ITE reads in the drain path.
++ */
++void its_send_discard_cmd(struct its_desc *its, uint32_t dev_id,
++                         uint32_t event)
++{
++       uint64_t cmd[4] = {};
++
++       /* DW0: command = 0x0F, DeviceID */
++       cmd[0] = (0x0FULL) | ((uint64_t)dev_id << 32);
++       /* DW1: EventID */
++       cmd[1] = (uint64_t)event;
++       cmd[2] = 0;
++       cmd[3] = 0;
++
++       its_write_command(its, cmd);
++}
++
++/**
++ * its_send_clear_cmd - Clear the pending state of an LPI
++ * @its:    ITS descriptor
++ * @dev_id: Device ID
++ * @event:  Event ID
++ *
++ * Corresponds to ITS CLEAR command.  Clears the pending bit for the LPI
++ * mapped to @event on @dev_id without removing the mapping.  Races with
++ * concurrent LPI delivery and collection table lookups.
++ */
++void its_send_clear_cmd(struct its_desc *its, uint32_t dev_id,
++                       uint32_t event)
++{
++       uint64_t cmd[4] = {};
++
++       /* DW0: command = 0x04, DeviceID */
++       cmd[0] = (0x04ULL) | ((uint64_t)dev_id << 32);
++       /* DW1: EventID */
++       cmd[1] = (uint64_t)event;
++       cmd[2] = 0;
++       cmd[3] = 0;
++
++       its_write_command(its, cmd);
++}
+
+diff --git a/lib/arm64/vgic.c b/lib/arm64/vgic.c
+index xxxxxxx..xxxxxxx 100644
+--- a/tools/testing/selftests/kvm/lib/arm64/vgic.c
++++ b/tools/testing/selftests/kvm/lib/arm64/vgic.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * ARM vGIC helper library for KVM selftests
++ * Extended with __vgic_its_setup_at() for the ITS race harness.
+  */
+ #include "kvm_util.h"
+ #include "arch/arm64/vgic.h"
++
++/**
++ * __vgic_its_setup_at - Set up an ITS instance at an explicit GPA
++ * @vm:       The KVM VM handle
++ * @its_base: GPA of the ITS MMIO window (must be 64K-aligned, must not
++ *            overlap any other device or MMIO region already in the VM)
++ *
++ * This is a generalisation of vgic_its_setup() that allows the caller to
++ * specify the ITS base address rather than defaulting to GITS_BASE_GPA.
++ * It is needed when two independent ITS instances are required (as in
++ * vgic_its_race_fuzz), since the standard helper hardcodes a single GPA.
++ *
++ * Returns a freshly allocated its_desc on success, NULL on failure.
++ * The caller is responsible for freeing it via its_free() (if such a
++ * helper exists) or kvm_vm_free() which tears down all ITS state.
++ */
++struct its_desc *__vgic_its_setup_at(struct kvm_vm *vm, uint64_t its_base)
++{
++       struct kvm_create_device cd = {
++               .type  = KVM_DEV_TYPE_ARM_VGIC_ITS,
++               .flags = 0,
++       };
++       struct its_desc *its;
++       int ret;
++
++       /* Ask KVM to create a new ITS device */
++       ret = ioctl(vm->fd, KVM_CREATE_DEVICE, &cd);
++       if (ret < 0) {
++               perror("KVM_CREATE_DEVICE (ITS)");
++               return NULL;
++       }
++
++       its = calloc(1, sizeof(*its));
++       if (!its) {
++               close(cd.fd);
++               return NULL;
++       }
++
++       its->fd     = cd.fd;
++       its->vm     = vm;
++       its->base   = its_base;
++
++       /* Set the ITS MMIO base address */
++       ret = its_device_attr_set_u64(its->fd,
++                                     KVM_DEV_ARM_VGIC_GRP_ADDR,
++                                     KVM_VGIC_ITS_ADDR_TYPE,
++                                     its_base);
++       if (ret < 0) {
++               perror("KVM_DEV_ARM_VGIC_GRP_ADDR (ITS base)");
++               free(its);
++               close(cd.fd);
++               return NULL;
++       }
++
++       /* Initialise the ITS (transition from RESET to QUIESCENT) */
++       ret = its_device_attr_set_u64(its->fd,
++                                     KVM_DEV_ARM_VGIC_GRP_CTRL,
++                                     KVM_DEV_ARM_VGIC_CTRL_INIT,
++                                     0);
++       if (ret < 0) {
++               perror("KVM_DEV_ARM_VGIC_CTRL_INIT (ITS)");
++               free(its);
++               close(cd.fd);
++               return NULL;
++       }
++
++       return its;
++}
+
+diff --git a/tools/testing/selftests/kvm/Makefile.kvm b/tools/testing/selftests/kvm/Makefile.kvm
+index xxxxxxx..xxxxxxx 100644
+--- a/tools/testing/selftests/kvm/Makefile.kvm
++++ b/tools/testing/selftests/kvm/Makefile.kvm
+@@ -1,3 +1,4 @@
+ # KVM selftests binary list (arm64-specific additions)
+ # Add new arm64-only tests here.
+ TEST_GEN_PROGS_arm64 += arm64/vgic_its_race_fuzz
++# ^ vGIC ITS concurrency race harness (CVE-2026-46316 family)

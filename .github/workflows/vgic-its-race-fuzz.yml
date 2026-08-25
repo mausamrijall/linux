@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# vgic-its-race-fuzz.yml  --  KVM/arm64 ITS concurrency-race CI harness
+#
+# Builds a KASAN+lockdep arm64 kernel, boots it under QEMU TCG, and runs
+# vgic_its_race_fuzz across a matrix of shapes/seeds.  Designed to run on
+# ordinary x86-64 GitHub-hosted runners (no ARM hardware, no nested KVM).
+#
+# Trigger summary
+#   workflow_dispatch  -- manual, duration tunable via input
+#   schedule           -- nightly at 03:17 UTC
+#   push               -- any change under arch/arm64/kvm/vgic/ or the
+#                         harness / workflow files themselves
+
+name: vgic-its-race-fuzz
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_secs:
+        description: 'Stress duration per matrix leg (seconds)'
+        required: false
+        default: '120'
+        type: string
+
+  schedule:
+    - cron: '17 3 * * *'
+
+  push:
+    paths:
+      - 'arch/arm64/kvm/vgic/**'
+      - 'virt/kvm/arm/**'
+      - 'tools/testing/selftests/kvm/arm64/vgic_its_race_fuzz.c'
+      - '.github/workflows/vgic-its-race-fuzz.yml'
+      - '.github/workflows/configs/kasan-vgic-fuzz.config'
+      - '.github/workflows/selftests/harness_init.c'
+
+env:
+  # These can be overridden by repository/organisation variables.
+  KERNEL_REPO: ${{ github.repository }}
+  KERNEL_REF:  ${{ github.sha }}
+
+  CROSS_COMPILE: aarch64-linux-gnu-
+  ARCH:          arm64
+
+  # QEMU machine parameters
+  QEMU_MACHINE: virt,gic-version=3,its=on,virtualization=on
+  QEMU_CPU:     cortex-a57
+  QEMU_MEM:     2048M
+  # Serial log timeout: give the guest this many seconds to boot + finish
+  BOOT_TIMEOUT: 600
+
+  # Grep patterns that indicate a KASAN / lockdep / BUG hit in the log.
+  # Deliberately broad -- false-positives require human review.
+  BUG_PATTERN: >-
+    BUG:|KASAN:|use-after-free|double-free|corruption detected|
+    WARNING: possible circular locking|possible deadlock detected|
+    kernel BUG at|Unable to handle kernel|Oops|Call trace:
+
+jobs:
+  # -----------------------------------------------------------------------
+  # Job 1: build the KASAN arm64 kernel and the harness binary
+  # -----------------------------------------------------------------------
+  build-harness:
+    name: Build kernel + harness (arm64 KASAN)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    outputs:
+      kernel-artifact: ${{ steps.upload-kernel.outputs.artifact-id }}
+      initrd-artifact: ${{ steps.upload-initrd.outputs.artifact-id }}
+
+    steps:
+      - name: Checkout kernel tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.KERNEL_REPO }}
+          ref:        ${{ env.KERNEL_REF }}
+          fetch-depth: 1
+
+      # ── toolchain ────────────────────────────────────────────────────────
+      - name: Install cross-toolchain and build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            bc bison flex libelf-dev libssl-dev \
+            make cpio gzip
+
+      # ── kernel config ─────────────────────────────────────────────────
+      - name: Generate base defconfig for arm64
+        run: |
+          make ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE} \
+            defconfig
+
+      - name: Apply KASAN + lockdep kconfig fragment
+        run: |
+          ./scripts/kconfig/merge_config.sh -m .config \
+            .github/workflows/configs/kasan-vgic-fuzz.config
+          make ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE} \
+            olddefconfig
+
+      # ── kernel build ──────────────────────────────────────────────────
+      - name: Build kernel Image
+        run: |
+          make -j$(nproc) \
+            ARCH=arm64 \
+            CROSS_COMPILE=${CROSS_COMPILE} \
+            Image
+
+      # ── KVM selftests (includes harness) ─────────────────────────────
+      - name: Build KVM selftests (arm64)
+        run: |
+          make -j$(nproc) \
+            ARCH=arm64 \
+            CROSS_COMPILE=${CROSS_COMPILE} \
+            -C tools/testing/selftests/kvm \
+            TARGETS=arm64 \
+            OUTPUT=$(pwd)/kvm-selftests
+
+      # ── initramfs ─────────────────────────────────────────────────────
+      - name: Build static harness_init
+        run: |
+          ${CROSS_COMPILE}gcc \
+            -static -O2 -Wall -Wextra \
+            -o harness_init_bin \
+            .github/workflows/selftests/harness_init.c
+
+      - name: Assemble initramfs cpio
+        run: |
+          mkdir -p initrd_root/{bin,dev,etc,proc,sys,tmp}
+          cp harness_init_bin initrd_root/init
+          chmod +x initrd_root/init
+
+          # Copy harness binary
+          cp kvm-selftests/arm64/vgic_its_race_fuzz \
+             initrd_root/bin/vgic_its_race_fuzz
+
+          # Minimal /dev nodes (mknod requires root; use static approach)
+          # The guest kernel will populate /dev via devtmpfs.
+
+          ( cd initrd_root && find . | cpio --quiet -H newc -o ) \
+            | gzip -9 > initrd.img.gz
+
+      # ── upload artifacts ─────────────────────────────────────────────
+      - name: Upload kernel Image
+        id: upload-kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-image-arm64-kasan
+          path: arch/arm64/boot/Image
+          retention-days: 3
+
+      - name: Upload initrd
+        id: upload-initrd
+        uses: actions/upload-artifact@v4
+        with:
+          name: initrd-vgic-fuzz
+          path: initrd.img.gz
+          retention-days: 3
+
+  # -----------------------------------------------------------------------
+  # Job 2: run the harness across a matrix of shapes × seeds
+  # -----------------------------------------------------------------------
+  run-harness:
+    name: "Fuzz [${{ matrix.args }}]"
+    needs: build-harness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        args:
+          # Format passed verbatim to vgic_its_race_fuzz as argv:
+          #   <duration_secs> <vcpus> <devs> <events> <colls> <seed>
+          - "120 4 2 64 8 0xdeadbeef"
+          - "120 4 2 64 8 0xcafebabe"
+          - "120 8 4 128 16 0x12345678"
+          - "120 8 2 64 8 0xabcdef01"
+          - "120 4 4 128 16 0xfeedface"
+          - "120 2 2 32 4 0x0badf00d"
+
+    env:
+      DURATION: ${{ github.event.inputs.duration_secs || '120' }}
+
+    steps:
+      - name: Download kernel Image
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-image-arm64-kasan
+          path: boot
+
+      - name: Download initrd
+        uses: actions/download-artifact@v4
+        with:
+          name: initrd-vgic-fuzz
+          path: boot
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-arm
+
+      - name: Run QEMU guest
+        id: qemu-run
+        run: |
+          # Build the kernel cmdline -- pass matrix args as harness_args=
+          HARNESS_ARGS="${{ matrix.args }}"
+          # Override duration from workflow_dispatch if present
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            # Replace first field (duration) with the dispatch input
+            HARNESS_ARGS="${DURATION} $(echo ${HARNESS_ARGS} | cut -d' ' -f2-)"
+          fi
+
+          LOGFILE="console-$(echo '${{ matrix.args }}' | tr ' ' '_').log"
+          echo "LOGFILE=${LOGFILE}" >> $GITHUB_ENV
+
+          timeout ${BOOT_TIMEOUT} \
+          qemu-system-aarch64 \
+            -M   ${QEMU_MACHINE} \
+            -cpu ${QEMU_CPU} \
+            -m   ${QEMU_MEM} \
+            -smp 8 \
+            -kernel boot/Image \
+            -initrd boot/initrd.img.gz \
+            -append "console=ttyAMA0 panic=1 init=/init \
+                     harness_args=${HARNESS_ARGS// /,}" \
+            -nographic \
+            -no-reboot \
+            -serial "file:${LOGFILE}" \
+          || true
+
+          echo "Guest exited (or timed out). Log: ${LOGFILE}"
+
+      - name: Upload console log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-${{ strategy.job-index }}
+          path: ${{ env.LOGFILE }}
+          retention-days: 14
+
+      - name: Fail job if a bug signature was found
+        run: |
+          if grep -qiP \
+            'BUG:|KASAN:|use-after-free|double-free|corruption detected|WARNING: possible circular locking|possible deadlock detected|kernel BUG at|Unable to handle kernel|Oops|Call trace:' \
+            "${LOGFILE}"; then
+            echo "::error::Bug signature detected in console log for args: ${{ matrix.args }}"
+            echo "--- first 100 lines of match context ---"
+            grep -iP --context=5 \
+              'BUG:|KASAN:|use-after-free|double-free|corruption detected|WARNING: possible circular locking|possible deadlock detected|kernel BUG at|Unable to handle kernel|Oops|Call trace:' \
+              "${LOGFILE}" | head -100
+            exit 1
+          else
+            echo "No bug signature found for args: ${{ matrix.args }}"
+          fi
+
+  # -----------------------------------------------------------------------
+  # Job 3: gate — aggregates all matrix results
+  # -----------------------------------------------------------------------
+  fuzz-gate:
+    name: Fuzz gate (all matrix legs)
+    needs: run-harness
+    runs-on: ubuntu-24.04
+    if: always()
+    steps:
+      - name: Check all legs passed
+        run: |
+          if [ "${{ needs.run-harness.result }}" = "success" ]; then
+            echo "All matrix legs passed."
+          else
+            echo "::error::One or more matrix legs failed — see individual job logs."
+            exit 1
+          fi

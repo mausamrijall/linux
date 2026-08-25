@@ -447,3 +447,37 @@ void gic_rdist_enable_lpis(gpa_t cfg_table, size_t cfg_table_size,
 	ctlr |= GICR_CTLR_ENABLE_LPIS;
 	writel_relaxed(ctlr, rdist_base + GICR_CTLR);
 }
+
+/*
+ * gic_rdist_toggle_lpis - Host-side helper to enable or disable LPI delivery
+ *
+ * @gic_fd:   GIC device file descriptor (returned by vgic_v3_setup)
+ * @vcpu_id:  vCPU index whose redistributor should be updated
+ * @enable:   true = set EnableLPIs, false = clear EnableLPIs
+ *
+ * Reads GICR_CTLR for @vcpu_id via KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+ * toggles the EnableLPIs bit, and writes it back.  This is a host-side
+ * ioctl() path, so it races with concurrent guest KVM_RUN exits that
+ * touch the same redistributor -- which is exactly the concurrency the
+ * vgic_its_race_fuzz harness wants to exercise.
+ *
+ * Note: the GIC specification marks EnableLPIs as RES1 once set.  The
+ * vGIC emulation must handle a clear gracefully (not crash); provoking
+ * that handling is the point.
+ */
+void gic_rdist_toggle_lpis(int gic_fd, u32 vcpu_id, bool enable)
+{
+	u64 attr = ((u64)vcpu_id << 32) | GICR_CTLR;
+	u32 ctlr;
+
+	kvm_device_attr_get(gic_fd, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+			    attr, &ctlr);
+
+	if (enable)
+		ctlr |= GICR_CTLR_ENABLE_LPIS;
+	else
+		ctlr &= ~GICR_CTLR_ENABLE_LPIS;
+
+	kvm_device_attr_set(gic_fd, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
+			    attr, &ctlr);
+}

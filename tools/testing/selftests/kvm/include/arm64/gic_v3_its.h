@@ -16,4 +16,11 @@ void its_send_mapti_cmd(void *cmdq_base, u32 device_id, u32 event_id,
 void its_send_invall_cmd(void *cmdq_base, u32 collection_id);
 void its_send_sync_cmd(void *cmdq_base, u32 vcpu_id);
 
+/* Commands added for the vgic_its_race_fuzz concurrency harness */
+void its_send_movi_cmd(void *cmdq_base, u32 device_id, u32 event_id,
+		       u32 collection_id);
+void its_send_inv_cmd(void *cmdq_base, u32 device_id, u32 event_id);
+void its_send_discard_cmd(void *cmdq_base, u32 device_id, u32 event_id);
+void its_send_clear_cmd(void *cmdq_base, u32 device_id, u32 event_id);
+
 #endif // __SELFTESTS_GIC_V3_ITS_H__
