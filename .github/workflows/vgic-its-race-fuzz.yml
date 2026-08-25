@@ -116,12 +116,21 @@ jobs:
             Image
 
       # ── KVM selftests (includes harness) ─────────────────────────────
+      - name: Generate arm64 sysreg-defs.h (required by selftests)
+        run: |
+          # sysreg-defs.h is generated from arch/arm64/tools/sysreg.
+          # The selftests build looks for it at:
+          #   tools/arch/arm64/include/generated/asm/sysreg-defs.h
+          # The tools Makefile places it at $(OUTPUT)arch/arm64/include/generated/...
+          # so we pass OUTPUT=$(pwd)/tools/ to land it in the right place.
+          make -j$(nproc) \
+            ARCH=arm64 \
+            CROSS_COMPILE=${CROSS_COMPILE} \
+            OUTPUT=$(pwd)/tools/ \
+            -C tools/arch/arm64/tools
+
       - name: Build KVM selftests (arm64)
         run: |
-          # The KVM selftest Makefile cross-compiles the test binaries.
-          # We must point it at the aarch64 sysroot so it can find
-          # bits/wordsize.h and friends.  The cross-compiler on ubuntu-24.04
-          # keeps its sysroot under /usr/aarch64-linux-gnu.
           SYSROOT=/usr/aarch64-linux-gnu
           make -j$(nproc) \
             ARCH=arm64 \
@@ -129,7 +138,6 @@ jobs:
             CC="${CROSS_COMPILE}gcc --sysroot=${SYSROOT}" \
             -C tools/testing/selftests/kvm \
             OUTPUT=$(pwd)/kvm-selftests \
-            INSTALL_PATH=$(pwd)/kvm-selftests \
             arm64/vgic_its_race_fuzz
 
       # ── initramfs ─────────────────────────────────────────────────────
