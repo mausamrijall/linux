@@ -262,3 +262,88 @@ void its_send_sync_cmd(void *cmdq_base, u32 vcpu_id)
 
 	its_send_cmd(cmdq_base, &cmd);
 }
+
+/*
+ * its_send_movi_cmd - Move an interrupt to a different collection
+ *
+ * Encodes the ITS MOVI command (opcode 0x01).  Re-routes the LPI mapped to
+ * @event_id on @device_id to collection @collection_id.  The physical intid
+ * is unchanged; only the target redistributor changes.
+ *
+ * Used by vgic_its_race_fuzz to exercise concurrent routing changes while
+ * EnableLPIs is being toggled on the affected redistributors.
+ */
+void its_send_movi_cmd(void *cmdq_base, u32 device_id, u32 event_id,
+		       u32 collection_id)
+{
+	struct its_cmd_block cmd = {};
+
+	its_encode_cmd(&cmd, GITS_CMD_MOVI);
+	its_encode_devid(&cmd, device_id);
+	its_encode_event_id(&cmd, event_id);
+	its_encode_collection(&cmd, collection_id);
+
+	its_send_cmd(cmdq_base, &cmd);
+}
+
+/*
+ * its_send_inv_cmd - Invalidate the cached ITE for one interrupt
+ *
+ * Encodes the ITS INV command (opcode 0x0C).  Forces the ITS to discard its
+ * cached copy of the ITE for @event_id on @device_id and re-read it from
+ * memory on the next translation.
+ *
+ * Used by vgic_its_race_fuzz to race ITE cache invalidation against
+ * concurrent drain and EnableLPIs toggling.
+ */
+void its_send_inv_cmd(void *cmdq_base, u32 device_id, u32 event_id)
+{
+	struct its_cmd_block cmd = {};
+
+	its_encode_cmd(&cmd, GITS_CMD_INV);
+	its_encode_devid(&cmd, device_id);
+	its_encode_event_id(&cmd, event_id);
+
+	its_send_cmd(cmdq_base, &cmd);
+}
+
+/*
+ * its_send_discard_cmd - Remove an ITE from the interrupt translation table
+ *
+ * Encodes the ITS DISCARD command (opcode 0x0F).  Removes the ITE for
+ * @event_id on @device_id and marks the LPI as not-pending.
+ *
+ * This is the command most likely to produce a use-after-free if the kernel
+ * frees the ITE while another CPU is concurrently reading it in the drain
+ * path -- the core race the vgic_its_race_fuzz harness is hunting.
+ */
+void its_send_discard_cmd(void *cmdq_base, u32 device_id, u32 event_id)
+{
+	struct its_cmd_block cmd = {};
+
+	its_encode_cmd(&cmd, GITS_CMD_DISCARD);
+	its_encode_devid(&cmd, device_id);
+	its_encode_event_id(&cmd, event_id);
+
+	its_send_cmd(cmdq_base, &cmd);
+}
+
+/*
+ * its_send_clear_cmd - Clear the pending state of an LPI without removing it
+ *
+ * Encodes the ITS CLEAR command (opcode 0x04).  Clears the pending bit for
+ * the LPI mapped to @event_id on @device_id, leaving the ITE intact.
+ *
+ * Used by vgic_its_race_fuzz to race pending-bit updates against concurrent
+ * LPI delivery and collection table lookups.
+ */
+void its_send_clear_cmd(void *cmdq_base, u32 device_id, u32 event_id)
+{
+	struct its_cmd_block cmd = {};
+
+	its_encode_cmd(&cmd, GITS_CMD_CLEAR);
+	its_encode_devid(&cmd, device_id);
+	its_encode_event_id(&cmd, event_id);
+
+	its_send_cmd(cmdq_base, &cmd);
+}

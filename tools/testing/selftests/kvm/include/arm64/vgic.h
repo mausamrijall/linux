@@ -36,5 +36,6 @@ void kvm_irq_write_isactiver(int gic_fd, u32 intid, struct kvm_vcpu *vcpu);
 #define KVM_IRQCHIP_NUM_PINS	(1020 - 32)
 
 int vgic_its_setup(struct kvm_vm *vm);
+int vgic_its_setup_at(struct kvm_vm *vm, u64 its_base_gpa);
 
 #endif // SELFTEST_KVM_VGIC_H

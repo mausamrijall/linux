@@ -62,4 +62,20 @@ void gic_irq_set_group(unsigned int intid, bool group);
 void gic_rdist_enable_lpis(gpa_t cfg_table, size_t cfg_table_size,
 			   gpa_t pend_table);
 
+/*
+ * gic_rdist_toggle_lpis - Host-side: enable or disable LPI delivery on one
+ * redistributor.  Used by vgic_its_race_fuzz to race EnableLPIs toggling
+ * against concurrent ITS command processing.
+ */
+void gic_rdist_toggle_lpis(int gic_fd, u32 vcpu_id, bool enable);
+
+/*
+ * GITS1_BASE_GPA - GPA for a second independent ITS instance.
+ *
+ * Placed one ITS-size slot above GITS_BASE_GPA so the two MMIO windows do
+ * not overlap.  Used only by vgic_its_race_fuzz; nothing else in the default
+ * selftest memory layout uses this range.
+ */
+#define GITS1_BASE_GPA		(GITS_BASE_GPA + KVM_VGIC_V3_ITS_SIZE)
+
 #endif /* SELFTEST_KVM_GIC_H */
