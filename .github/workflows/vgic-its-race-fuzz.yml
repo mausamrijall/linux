@@ -137,11 +137,15 @@ jobs:
           #              inside /usr/aarch64-linux-gnu
           # The cross-linker finds libc via its own multilib search path;
           # we only need --sysroot so the compiler finds <bits/wordsize.h>.
+          #
+          # Also add tools/include so that <linux/sizes.h> (and other kernel
+          # tool-headers) resolve correctly. The selftest source uses it
+          # directly; it lives at tools/include/linux/sizes.h in the tree.
           SYSROOT=/usr/aarch64-linux-gnu
           make -j$(nproc) \
             ARCH=arm64 \
             CROSS_COMPILE=${CROSS_COMPILE} \
-            CFLAGS="--sysroot=${SYSROOT}" \
+            CFLAGS="--sysroot=${SYSROOT} -I$(pwd)/tools/include" \
             -C tools/testing/selftests/kvm \
             OUTPUT=$(pwd)/kvm-selftests \
             arm64/vgic_its_race_fuzz
